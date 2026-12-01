@@ -18,7 +18,9 @@ over unordered containers):
   average entry price, a trailing stop under the peak close since the entry, a breakeven exit
   that arms once the position is far enough ahead, and an equity guard that stops new cycles
   once the account is far enough below its own peak. Every one of them reads the latest close
-  and nothing else.
+  and nothing else. The hard stop unwinds in two parts, half the exposure on the bar that trips
+  it and the rest on the next one, and the carry waits a short cooldown afterwards instead of
+  chasing the move that stopped it.
 * A churn clip keeps the trade count up inside a cycle that is already running: it trims a slice
   of the position and buys it straight back on the next bar. The slice is a full round trip, so
   it pays its fees, its slippage and its impact like any other trade, and it is deliberately the
@@ -66,6 +68,7 @@ CFG = {
     "max_hold": 0,             # bars a cycle may run before it unwinds (0 disables)
     # Risk
     "equity_guard_bps": 800,   # no new cycles below this drawdown from the equity peak
+    "stop_cooldown_bars": 15,  # bars the carry waits after a stop took the position out
     # Participation
     "participate_bars": 12,    # bars without a fill before the relaxed entry is taken
     "participate_hold": 6,     # bars the participation clip is held
@@ -95,7 +98,6 @@ class Strategy:
     def __init__(self, cfg):
         self.cfg = dict(cfg)
         self.closes = []          # every close of the symbol's bars, oldest first
-        self.highs = []           # every high of the symbol's bars, oldest first
         self.seq = -1             # the batch being answered
         self.phase = "flat"       # flat | building | holding | unwinding | dumping
         self.fallback = False     # the cycle was opened by the participation rule
@@ -111,6 +113,9 @@ class Strategy:
         self.equity_peak = None   # the account's highest equity
         self.churn_at = 0         # seq of the next churn action
         self.churn_buy = False    # the churn trims a slice, then buys it back
+        self.dump_parts = 1       # parts the current unwind still has to sell
+        self.stopped = False      # a stop took the position out
+        self.cooldown_until = 0   # seq before which the carry may not open again
 
     # -------------------------------------------------------------- indicators
 
@@ -152,21 +157,21 @@ class Strategy:
 
     # ------------------------------------------------------------------ exits
 
-    def _stop_hit(self, close):
-        """Whether the latest close trips the hard stop, the breakeven exit or the trailing stop."""
+    def _stop_kind(self, close):
+        """Which exit the latest close trips: the hard stop, the breakeven exit or the trail."""
         cfg = self.cfg
         if not self.avg_price:
-            return False
+            return None
         if cfg["stop_bps"] and close * BPS <= self.avg_price * (BPS - cfg["stop_bps"]):
-            return True
+            return "hard"
         if cfg["be_trigger_bps"] and self.avg_price:
             gain = (close - self.avg_price) * BPS // self.avg_price
             if gain >= cfg["be_trigger_bps"] and close <= self.avg_price:
-                return True
+                return "breakeven"
         if cfg["trail_bps"] and self.peak_close is not None:
             if close * BPS <= self.peak_close * (BPS - cfg["trail_bps"]):
-                return True
-        return False
+                return "trail"
+        return None
 
     # ----------------------------------------------------------------- orders
 
@@ -242,7 +247,6 @@ class Strategy:
         for bar in batch.get("bars") or []:
             if bar["symbol"] == SYMBOL:
                 self.closes.append(int(bar["c"]))
-                self.highs.append(int(bar["h"]))
 
         close = state.close(SYMBOL)
         held = state.positions.get(SYMBOL)
@@ -279,12 +283,17 @@ class Strategy:
 
         # ---- flat: look for a cycle to open
         if qty == 0:
+            if self.stopped:
+                # A stop took the position out: wait before the carry opens again, so the bot
+                # does not chase the move that stopped it.
+                self.stopped = False
+                self.cooldown_until = self.seq + self.cfg["stop_cooldown_bars"]
             self._reset_cycle()
             if guard:
                 return orders
             ready = len(self.closes) >= cfg["warmup_n"]
             core = False
-            if ready and self._trending():
+            if ready and self._trending() and self.seq >= self.cooldown_until:
                 if cfg["entry_mode"] == "always":
                     core = True
                 elif self._breakout(cfg["entry_n"], cfg["entry_band_bps"]):
@@ -321,8 +330,14 @@ class Strategy:
         if self.peak_close is None or close > self.peak_close:
             self.peak_close = close
 
-        if self._stop_hit(close):
+        kind = self._stop_kind(close)
+        if kind is not None:
+            if self.phase != "dumping":
+                # The hard stop unwinds in two parts, so half the exposure is gone on the bar
+                # that trips it and the rest on the next one.
+                self.dump_parts = 2 if kind == "hard" else 1
             self.phase = "dumping"
+            self.stopped = True
         elif self.fallback and self.bars_in >= cfg["participate_hold"]:
             self.phase = "unwinding"
         elif self.phase == "building":
@@ -345,7 +360,14 @@ class Strategy:
 
         sell_qty = None
         if self.phase == "dumping":
-            sell_qty = self._sell_qty(state, close, True)
+            if self.dump_parts >= 2:
+                part = qty // 2
+                if part <= 0 or _value_of(part, close) < MIN_NOTIONAL:
+                    part = qty
+                self.dump_parts = 1
+                sell_qty = part
+            else:
+                sell_qty = qty
         elif self.phase == "unwinding":
             sell_qty = self._sell_qty(state, close, self.fallback)
         if sell_qty is not None and sell_qty > 0:
@@ -388,6 +410,7 @@ class Strategy:
         self.peak_close = None
         self.bars_in = 0
         self.churn_buy = False
+        self.dump_parts = 1
 
 
 def on_batch(state, batch):
